@@ -1,0 +1,307 @@
+HBM Yield, Defect, Group Monitoring Knowledge — Data Generation Principles (English)
+
+Purpose
+- This document explains how the Knowledge files are produced from raw data, what each metric means, and the most common reasons why “the report did not update”.
+- Use this as a Knowledge file in Copilot Studio so the agent can answer questions consistently and correctly.
+
+Scope of this document
+- Matches the current pipeline logic:
+  - Renamed yield categories: CR3 / Pre TNR / TNR (see “Terminology Renaming”)
+  - 6-hour / 12-hour fixed windows aligned to the 19:00 boundary
+  - Plan B risk alerts: evaluate and output only the last 24 hours
+  - Baseline uses both current-week and last-week files (history)
+  - Group monitoring: step-to-group mapping and group-level performance tables
+  - Group alerts: significant up/down shifts in group performance
+  - Lot drill-down: top contributing lots even when no spike; and “streak lots” across consecutive windows
+
+
+0) Terminology Renaming (IMPORTANT)
+
+To match internal naming conventions, the reporting labels are renamed as follows:
+- CR3 (overall) = previously called “MLY (overall)”
+- Pre TNR = previously called “CR3” (anchor-based denominator on POST C4D INSP)
+- TNR stays as TNR
+
+How to interpret the names in outputs
+- CR3 (overall) is the combined (Pre TNR + TNR) total volume and scrap.
+- Pre TNR is the pre-tape-and-reel portion (all in-scope steps except the TNR step), and uses the POST C4D INSP anchor denominator.
+- TNR is the tape-and-reel portion and uses the HBM TAPE AND REEL anchor denominator.
+
+If you see older files that still use “MLY/CR3/TNR” naming
+- Treat MLY as CR3 (overall)
+- Treat CR3 as Pre TNR
+- TNR remains TNR
+
+
+1) Raw Data Inputs
+
+The pipeline reads two types of raw data, and it reads BOTH “current” and “last week” copies to build enough history for baselines.
+
+A) Scrap (defect / scrap events)
+- Files:
+  - scarp_total.csv
+  - scarp_total_lastweek.csv
+- Required columns:
+  - LotId
+  - Location (step name)
+  - DateTime
+  - Qty
+  - Reason (defect code)
+- Key rule:
+  - Only Qty > 0 is treated as real loss.
+  - Qty = 0 is considered a record-only event and is ignored for yield/defect calculations.
+
+B) StepMoveIn (denominator / volume)
+- Files:
+  - stepmovein_total.csv
+  - stepmovein_total_lastweek.csv
+- Required columns:
+  - StepID
+  - StepEndedDT
+  - DieQtyIn
+  - DieQtyOut
+  - LotID (needed for lot-level denominators)
+- Purpose:
+  - DieQtyIn is the denominator (“total_die”) for yield, fail_rate, and dppm.
+
+Important note (common confusion)
+- If Scrap updates to a newer date but StepMoveIn does not, the report may NOT show newer yield windows.
+- Reason: yield requires denominators from StepMoveIn (DieQtyIn). Without new StepMoveIn timestamps, the newest window cannot be computed correctly.
+
+
+2) Data Cleaning and Filtering
+
+A) Step whitelist (scope)
+- The system only processes steps listed in CR3_STEPS.
+- Scrap rows with Location not in CR3_STEPS are dropped.
+- StepMoveIn rows with StepID not in CR3_STEPS are dropped.
+
+B) Text cleanup and de-duplication
+- Text fields are normalized (trim spaces, remove carriage returns, collapse repeated whitespace).
+- Scrap events are de-duplicated by:
+  - LotId + Location + DateTime + Qty + Reason (+ MachId if present)
+  This reduces duplicated rows that would otherwise inflate counts.
+
+C) Timestamp parsing
+- DateTime and StepEndedDT are parsed into datetime using multiple known formats.
+
+
+3) Workweek and Fixed Windows
+
+A) Workweek rule
+- Workweek boundary is 19:00.
+- Length is 7 days.
+- A half-open interval is used:
+  - [week_start, week_start + 7 days)
+
+B) 6-hour and 12-hour windows
+- Windows are fixed-length slices aligned to the same 19:00 anchor.
+  - 6h windows
+  - 12h windows
+- Each Scrap and StepMoveIn record is assigned to exactly one window.
+
+
+4) Category Logic (CR3 overall vs Pre TNR vs TNR)
+
+Three reporting categories are used (labels are renamed):
+
+- TNR:
+  - Step name equals “HBM TAPE AND REEL”
+
+- Pre TNR:
+  - All other in-scope steps (the pre-tape-and-reel portion)
+
+- CR3 (overall):
+  - CR3(overall) = Pre TNR + TNR
+  - This is a combined (overall) view for reporting.
+
+
+5) Yield Calculation
+
+A) Denominator (total_die)
+- Pre TNR denominator:
+  - Sum of DieQtyIn at anchor step “POST C4D INSP”
+- TNR denominator:
+  - Sum of DieQtyIn at anchor step “HBM TAPE AND REEL”
+- CR3 (overall) denominator:
+  - CR3_total_die = Pre_TNR_total_die + TNR_total_die
+
+B) Numerator (scrap_qty)
+- For the same time range (week or window):
+  - Pre TNR scrap_qty: sum of Scrap Qty for all non-TNR in-scope steps
+  - TNR scrap_qty: sum of Scrap Qty for the TNR step
+  - CR3 (overall) scrap_qty = Pre_TNR_scrap_qty + TNR_scrap_qty
+
+C) Formula
+- yield_pct = (1 - scrap_qty / total_die) * 100
+
+
+6) Defect Metrics (fail_rate and dppm)
+
+For each defect code (Reason) in each window:
+- qty: total scrap die count for that defect code
+- fail_rate_pct = (qty / total_die) * 100
+- dppm = (qty / total_die) * 1,000,000
+
+Notes
+- total_die follows the chosen scope:
+  - For Pre TNR / TNR / CR3(overall): anchor-based denominators (Section 5)
+  - For step-level monitoring: the step’s own DieQtyIn in that window
+
+
+7) Group Monitoring (NEW)
+
+A) Step-to-Group mapping
+- Certain key steps are mapped to groups for higher-level monitoring.
+- Example mapping:
+  - CSAM: SAM INSPECT
+  - CADE: CARRIER DETACH INSP
+  - POREMN: POST REFLOW MNT INSP, POS RMNT INSP REVIEW
+  - POSI: POST SING INSP, POS SING INSP REVIEW
+  - POC4: POST C4D INSP, POST C4D INSP REVIEW
+
+B) Group yield metric
+- Group total_die is the sum of DieQtyIn across the group’s steps within the window.
+- Group scrap_qty is the sum of scrap Qty across the group’s steps within the window.
+- Group fail_rate_pct = (group_scrap_qty / group_total_die) * 100
+- Group yield_pct = (1 - group_scrap_qty / group_total_die) * 100
+
+C) Why group-level can be “no alert” even if a lot spikes
+- Lot spike compares lot_dppm against a defect-level baseline.
+- Group alert compares the entire group fail_rate against a group baseline.
+- A single spiky lot may not move the group’s overall fail_rate enough to pass group thresholds.
+
+
+8) Spike Alerts — Plan B (Recent 24 hours only)
+
+A) Defect spike alerts (step-level)
+- Alerts are evaluated and output only for windows whose window_end is within the last 24 hours.
+
+Baseline (history reference)
+- baseline_days = 3 days
+- baseline_windows = baseline_days converted to number of windows
+  - 12h: 3 days = 6 windows
+  - 6h: 3 days = 12 windows
+- Baseline data uses the combined history from:
+  - current files + lastweek files
+
+Baseline stats
+- baseline_dppm_median: median of dppm across the previous baseline_windows
+- baseline_mad: MAD (median absolute deviation) across the previous baseline_windows
+
+Alert trigger conditions (either one is enough)
+- Relative spike:
+  - cur_dppm >= baseline_dppm_median * (1 + REL_SPIKE)
+- MAD threshold:
+  - cur_dppm >= baseline_dppm_median + MAD_K * baseline_mad
+
+Gates (avoid noisy tiny denominators)
+- total_die >= MIN_DEN (default 1000)
+- qty >= MIN_QTY (default 5)
+
+B) Lot spike alerts
+- Lot spikes are computed using lot-level denominators (lot_total_die).
+- A lot spike occurs when lot_dppm or lot_fail_rate is abnormally high versus the baseline for the same defect.
+- Gates:
+  - lot_total_die >= MIN_LOT_DEN
+  - lot_qty >= MIN_QTY
+
+
+9) Group Performance Alerts (NEW)
+
+Goal
+- Detect when a group’s overall fail_rate (or yield) significantly shifts upward (worse) or downward (better).
+
+Metric used
+- group fail_rate_pct (group_scrap_qty / group_total_die * 100)
+
+Baseline
+- Rolling baseline median and MAD are calculated from prior baseline_windows within the combined history.
+
+Trigger logic (any one can trigger)
+- Relative change (up): cur_fail_rate >= baseline * (1 + GROUP_REL_CHANGE)
+- Relative change (down): cur_fail_rate <= baseline * (1 - GROUP_REL_CHANGE)
+- MAD-based: abs(cur_fail_rate - baseline) >= GROUP_MAD_K * baseline_mad
+
+Gate
+- group_total_die >= GROUP_MIN_DEN
+
+
+10) Lot Drill-Down for Groups (Top lots + Streak lots)
+
+A) Top contributing lots (even if no spike)
+- group_lot_contrib lists the top lots within each group/defect/window.
+- This is used when you want “most suspicious lots” even if lot_spike_alerts is empty.
+
+B) Streak lots (consecutive poor performance)
+- group_lot_streaks identifies lots that repeatedly appear among top contributors across consecutive windows.
+- Typical use case:
+  - A group stays poor for multiple windows and the same lot(s) keep showing up.
+
+Streak definition (default)
+- Lookback: last 24 hours
+- Consider lots with rank_in_group <= STREAK_RANK_MAX
+- Streak triggers when the same (group, lot_id, defect_code) appears in consecutive windows at least STREAK_MIN_CONSEC times.
+
+
+11) Knowledge Outputs (How the agent should use them)
+
+A) weekly yield report.xlsx
+- yield_summary:
+  - weekly CR3/Pre TNR/TNR yield, total_die, scrap_qty
+- Pre_TNR_top10 and TNR_top10:
+  - Top 10 defect codes ranked by dppm (weekly)
+- meta:
+  - rules, anchors, boundaries, group mapping
+
+B) yield 6h knowledge.xlsx and yield 12h knowledge.xlsx
+- yield_6h or yield_12h:
+  - per-window CR3/Pre TNR/TNR total_die, scrap_qty, yield_pct
+- yield_step_6h or yield_step_12h:
+  - per-window step yield (key steps)
+- yield_group_6h or yield_group_12h:
+  - per-window group yield and fail_rate
+- meta
+
+C) defect 6h knowledge.xlsx and defect 12h knowledge.xlsx
+- defect_6h or defect_12h:
+  - per-window, per-step defect_code qty, fail_rate_pct, dppm
+- defect_spike_alerts:
+  - step-level defect spikes (Plan B)
+- lot_spike_alerts:
+  - lot-level spikes (Plan B)
+- group_performance_alerts_{Nh}h:
+  - group-level performance alerts (Plan B)
+- group_lot_contrib_{Nh}h:
+  - top lots per group/defect/window
+- group_lot_streaks_{Nh}h:
+  - consecutive “streak lots” per group
+- meta
+
+D) Text alert summaries
+- defect spike alerts 6h.txt / 12h.txt
+- lot spike alerts 6h.txt / 12h.txt
+- group performance alerts 6h.txt / 12h.txt
+
+
+12) Frequently Asked Questions (FAQ)
+
+Q1: Why does Scrap show newer dates, but Yield is still stuck on an older date?
+A1: Yield denominators come from StepMoveIn DieQtyIn. If StepMoveIn (StepEndedDT) has not updated to the newer date, the newest window’s total_die cannot be computed. As a result, yield windows may not advance.
+
+Q2: Why can a lot spike appear but group performance alert is empty?
+A2: Lot spike is a lot-level abnormality vs defect baseline. Group performance alert requires the group’s overall fail_rate to shift enough vs the group baseline and pass group gates (e.g., min_die and thresholds). A spiky lot may be real but too small to move the group KPI.
+
+Q3: What does Qty = 0 mean in Scrap?
+A3: Qty = 0 indicates a record-only event with no scrapped die. It is ignored for yield/defect calculations.
+
+
+13) Recommended Coverage Check (Optional but strongly recommended)
+
+To avoid confusion about “report not updated”, include these in a meta or text header:
+- Latest Scrap time (max DateTime)
+- Latest StepMoveIn time (max StepEndedDT)
+- Time gap (hours)
+
+If the gap is large, show a warning:
+- “Denominator data lagging; yield windows may not reflect newest scrap.”
